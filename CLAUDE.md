@@ -52,3 +52,7 @@ Pushes to `main` auto-deploy over SSH (`.github/workflows/deploy.yml`): `git pul
 - Ruff selects bandit (`S`), complexity (max 15) and naming rules. `B008` is ignored because FastAPI's `Depends()` in defaults is required. Tests are exempt from `S` and `N`.
 - Startup raises `RuntimeError` by design if any of `JWT_SECRET_KEY`, `MONGODB_URL`, `DATABASE_NAME`, `S3_BUCKET_NAME` or `AWS_ACCESS_KEY_ID` is empty (see `core/lifespan.py`). Locally, a placeholder for the two AWS values is enough to boot; only S3 features then fail.
 - **Pass/fail:** `assessments.pass_percentage` (default 50) is the only stored value. A submission's `result` is derived on read by `components/assessment/result.py` for completed submissions whose rounds are all scored, and is admin-only. Don't store it or add it to candidate-facing payloads. The overall `percentage` is total correct over total questions across all rounds.
+
+## Mandatory rule: no emojis
+
+**Never use emojis or emoji-like symbols (🔔 ⚠ ✓ ✕ ✦ and similar) in this project**: not in API/error/success messages, email or notification text, log messages that reach users, seed data or tests. The frontend renders icons itself (see `SOFTSUAVE-HIRE-FE/src/assets/icons/index.tsx`), so send plain text and, where the UI needs a symbol, a type or code field the frontend maps to an icon.

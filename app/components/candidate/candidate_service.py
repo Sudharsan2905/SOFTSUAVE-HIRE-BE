@@ -32,6 +32,7 @@ from app.common.utils import (
     utcnow,
 )
 from app.common.validators import is_valid_question_image_key
+from app.components.access_requests import access_request_service
 from app.components.candidate import timing
 from app.components.storage import s3_service
 from app.components.websocket.connection_manager import admin_manager, manager
@@ -121,11 +122,16 @@ def _enforce_share_window(share_doc: dict | None) -> None:
         raise ForbiddenException("This assessment link has expired.")
 
 
-async def get_candidate_assessment(db: AsyncIOMotorDatabase, share_link: str) -> dict:
+async def get_candidate_assessment(
+    db: AsyncIOMotorDatabase, share_link: str, candidate_id: str | None = None
+) -> dict:
     """Return assessment metadata for a candidate via share link, without internal question IDs.
 
     Also patches monitoring_overrides from the matching assessment_shares document so the
     frontend receives the effective monitoring config for this specific share link.
+
+    When ``candidate_id`` is given, the new-assessment approval gate runs first: a candidate
+    who needs approval gets ``{"access_request": {...}}`` and NO assessment details.
 
     Raises:
         NotFoundException: If the share link is invalid.
@@ -134,6 +140,11 @@ async def get_candidate_assessment(db: AsyncIOMotorDatabase, share_link: str) ->
 
     if not doc:
         raise NotFoundException(ErrorMessages.ASSESSMENT_NOT_FOUND)
+
+    if candidate_id:
+        blocked = await access_request_service.evaluate_gate(db, doc, candidate_id)
+        if blocked:
+            return {"access_request": blocked}
 
     safe = serialize_doc(doc)
     for field in _PUBLIC_ASSESSMENT_HIDDEN_FIELDS:
@@ -151,6 +162,22 @@ async def get_candidate_assessment(db: AsyncIOMotorDatabase, share_link: str) ->
             }
 
     return safe
+
+
+async def get_access_request_status(
+    db: AsyncIOMotorDatabase, share_link: str, candidate_id: str
+) -> dict:
+    """The candidate's approval state for the assessment behind ``share_link``.
+
+    Read-only (polled by the waiting screen): it never creates a request.
+
+    Raises:
+        NotFoundException: If the share link is invalid.
+    """
+    assessment, _ = await _resolve_assessment_and_share(db, share_link)
+    if not assessment:
+        raise NotFoundException(ErrorMessages.ASSESSMENT_NOT_FOUND)
+    return await access_request_service.get_candidate_status(db, assessment, candidate_id)
 
 
 async def _handle_existing_submission(db: AsyncIOMotorDatabase, existing: dict) -> dict:
@@ -353,7 +380,12 @@ async def start_assessment(db: AsyncIOMotorDatabase, share_link: str, candidate_
     if not assessment:
         raise NotFoundException(ErrorMessages.ASSESSMENT_NOT_FOUND)
 
-    # ── Candidate access restriction check ─────────────────────────────────
+    # ── New-assessment approval gate (first level) ─────────────────────────
+    blocked = await access_request_service.evaluate_gate(db, assessment, candidate_id)
+    if blocked:
+        return {"access_request": blocked}
+
+    # ── Candidate access restriction check (second level, mandatory for all) ─
     if share_doc:
         await _check_candidate_access_restriction(db, share_doc, candidate_id)
     else:
@@ -1408,7 +1440,8 @@ async def get_live_interviews(
     """
     skip, limit = paginate_query(page, page_size)
     sort_dir = 1 if sort_order == "asc" else -1
-    sort_field = sort_by if sort_by in ["started_at", "updated_at", "created_at"] else "started_at"
+    allowed_sorts = ["started_at", "updated_at", "created_at", "malpractice_count"]
+    sort_field = sort_by if sort_by in allowed_sorts else "started_at"
 
     pipeline: list[Any] = [
         {_MATCH: {"status": "in_progress"}},
@@ -1482,10 +1515,21 @@ async def get_live_interviews(
 
     pipeline.append(
         {
+            # Inclusion projection: the list only needs card fields, so skip the heavy
+            # per-submission payload (answers, screenshots, events) — keeps 1000s of rows fast.
             "$project": {
-                "rounds_data": 0,
-                "candidate": 0,
-                "assessment": 0,
+                "submission_id": 1,
+                "workspace_id": 1,
+                "assessment_id": 1,
+                "candidate_id": 1,
+                "candidate_name": 1,
+                "assessment_name": 1,
+                "status": 1,
+                "current_round": 1,
+                "started_at": 1,
+                "updated_at": 1,
+                "created_at": 1,
+                "malpractice_count": {"$ifNull": ["$malpractice_count", 0]},
             }
         }
     )
@@ -1495,7 +1539,10 @@ async def get_live_interviews(
     )
     total = count_res[0]["total"] if count_res else 0
 
-    pipeline += [{"$sort": {sort_field: sort_dir}}, {"$skip": skip}, {"$limit": limit}]
+    sort_spec: dict[str, int] = {sort_field: sort_dir}
+    if sort_field != "started_at":
+        sort_spec["started_at"] = -1  # stable tie-break
+    pipeline += [{"$sort": sort_spec}, {"$skip": skip}, {"$limit": limit}]
     docs = await db.assessment_submissions.aggregate(pipeline).to_list(limit)
 
     return {

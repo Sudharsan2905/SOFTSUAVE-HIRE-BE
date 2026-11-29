@@ -1,3 +1,4 @@
+import asyncio
 from typing import Any
 
 from bson import ObjectId
@@ -332,41 +333,63 @@ async def get_candidate_submission(
     Raises:
         NotFoundException: If the submission or requested version is not found.
     """
-    # Fetch the live submission first — needed for all paths
+    # Screenshots (up to ~2000 per session) are served by get_candidate_screenshots, so the
+    # main payload never loads or presigns them.
     sub = await db.assessment_submissions.find_one(
         {
             "assessment_id": ObjectId(assessment_id),
             "candidate_id": ObjectId(candidate_id),
-        }
+        },
+        {"screenshots": 0},
     )
     if not sub:
         raise NotFoundException(_ERR_SUBMISSION_NOT_FOUND)
 
     submission_id_str = str(sub["_id"])
 
-    # Fetch available versions list (summary only) for all paths
-    available_versions_cursor = db.assessment_version_history.find(
-        {"submission_id": sub["_id"]}
-    ).sort("version", 1)
-    version_docs = await available_versions_cursor.to_list(None)
-    available_versions = [
-        {
-            "version": vd.get("version"),
-            "status": vd.get("status"),
-            "percentage": vd.get("percentage", 0.0),
-            "started_at": _iso(vd.get("started_at")),
-            "completed_at": _iso(vd.get("completed_at")),
-        }
-        for vd in version_docs
-    ]
+    # Independent lookups run concurrently instead of one round trip after another.
+    async def _versions() -> list[dict]:
+        docs = (
+            await db.assessment_version_history.find(
+                {"submission_id": sub["_id"]},
+                {
+                    "version": 1,
+                    "status": 1,
+                    "percentage": 1,
+                    "started_at": 1,
+                    "completed_at": 1,
+                },
+            )
+            .sort("version", 1)
+            .to_list(None)
+        )
+        return [
+            {
+                "version": vd.get("version"),
+                "status": vd.get("status"),
+                "percentage": vd.get("percentage", 0.0),
+                "started_at": _iso(vd.get("started_at")),
+                "completed_at": _iso(vd.get("completed_at")),
+            }
+            for vd in docs
+        ]
+
+    async def _screenshot_count() -> int:
+        return await _count_screenshots(db, sub["_id"], version)
+
+    available_versions, assessment_doc, candidate_doc, screenshot_count = await asyncio.gather(
+        _versions(),
+        db.assessments.find_one({"_id": sub["assessment_id"]}, {"pass_percentage": 1}),
+        db.users.find_one({"_id": sub["candidate_id"]}, {"password_hash": 0}),
+        _screenshot_count(),
+    )
+    candidate_data = _build_candidate_dict(candidate_doc)
 
     # current_version is the max version number (= reaccess_count on live submission)
     current_version: int = sub.get("reaccess_count", 0)
 
     # Pass mark of the assessment; the pass/fail result is derived, never stored.
-    pass_percentage = effective_pass_percentage(
-        await db.assessments.find_one({"_id": sub["assessment_id"]}, {"pass_percentage": 1})
-    )
+    pass_percentage = effective_pass_percentage(assessment_doc)
 
     # ---------- HISTORICAL VERSION ----------
     if version != "current":
@@ -376,23 +399,20 @@ async def get_candidate_submission(
             raise NotFoundException(f"Invalid version: {version!r}") from None
 
         hist = await db.assessment_version_history.find_one(
-            {"submission_id": sub["_id"], "version": version_int}
+            {"submission_id": sub["_id"], "version": version_int}, {"screenshots": 0}
         )
         if not hist:
             raise NotFoundException(f"Version {version_int} not found for this submission")
 
-        # Fetch candidate (exclude password_hash)
-        candidate_doc = await db.users.find_one(
-            {"_id": sub["candidate_id"]},
-            {"password_hash": 0},
+        malpractice_events, hist_rounds = await asyncio.gather(
+            _resolve_malpractice_events(hist.get("malpractice_events", [])),
+            _resolve_round_question_images(
+                [
+                    {**r, "is_validated": r.get("is_validated", False)}
+                    for r in hist.get("rounds", [])
+                ]
+            ),
         )
-        candidate_data = _build_candidate_dict(candidate_doc)
-
-        # Resolve S3 URLs in malpractice events
-        malpractice_events = await _resolve_malpractice_events(hist.get("malpractice_events", []))
-
-        # Resolve S3 URLs in screenshots
-        screenshots = await _resolve_screenshots(hist.get("screenshots", []))
 
         return {
             "candidate": candidate_data,
@@ -408,34 +428,22 @@ async def get_candidate_submission(
             "completed_at": _iso(hist.get("completed_at")),
             "current_version": current_version,
             "available_versions": available_versions,
-            "rounds": await _resolve_round_question_images(
-                [
-                    {**r, "is_validated": r.get("is_validated", False)}
-                    for r in hist.get("rounds", [])
-                ]
-            ),
+            "rounds": hist_rounds,
             "malpractice_events": malpractice_events,
-            "screenshots": screenshots,
+            "screenshots": [],
+            "screenshot_count": screenshot_count,
             "monitoring_details": hist.get("monitoring_details"),
         }
 
     # ---------- CURRENT (LIVE) VERSION ----------
-    # Fetch candidate (exclude password_hash)
-    candidate_doc = await db.users.find_one(
-        {"_id": sub["candidate_id"]},
-        {"password_hash": 0},
+    async def _rounds() -> list:
+        return await _resolve_round_question_images(
+            await _build_live_rounds(sub.get("rounds_data", []), db)
+        )
+
+    rounds, malpractice_events = await asyncio.gather(
+        _rounds(), _resolve_malpractice_events(sub.get("malpractice_events", []))
     )
-    candidate_data = _build_candidate_dict(candidate_doc)
-
-    rounds = await _resolve_round_question_images(
-        await _build_live_rounds(sub.get("rounds_data", []), db)
-    )
-
-    # Resolve S3 URLs in malpractice events
-    malpractice_events = await _resolve_malpractice_events(sub.get("malpractice_events", []))
-
-    # Resolve S3 URLs in screenshots
-    screenshots = await _resolve_screenshots(sub.get("screenshots", []))
 
     return {
         "candidate": candidate_data,
@@ -453,8 +461,81 @@ async def get_candidate_submission(
         "available_versions": available_versions,
         "rounds": rounds,
         "malpractice_events": malpractice_events,
-        "screenshots": screenshots,
+        "screenshots": [],
+        "screenshot_count": screenshot_count,
         "monitoring_details": sub.get("monitoring_details"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Screenshots (paginated, loaded on demand)
+# ---------------------------------------------------------------------------
+
+
+def _screenshots_source(db: AsyncIOMotorDatabase, version: str) -> tuple[Any, str]:
+    """(collection, submission-id field) holding the screenshots for a version."""
+    if version == "current":
+        return db.assessment_submissions, "_id"
+    return db.assessment_version_history, "submission_id"
+
+
+async def _count_screenshots(
+    db: AsyncIOMotorDatabase, submission_oid: ObjectId, version: str
+) -> int:
+    coll, id_field = _screenshots_source(db, version)
+    match: dict[str, Any] = {id_field: submission_oid}
+    if version != "current":
+        try:
+            match["version"] = int(version)
+        except ValueError:
+            return 0
+    res = await coll.aggregate(
+        [
+            {"$match": match},
+            {"$project": {"n": {"$size": {"$ifNull": ["$screenshots", []]}}}},
+        ]
+    ).to_list(1)
+    return int(res[0]["n"]) if res else 0
+
+
+async def get_candidate_screenshots(
+    db: AsyncIOMotorDatabase,
+    assessment_id: str,
+    candidate_id: str,
+    version: str = "current",
+    page: int = 1,
+    page_size: int = 24,
+) -> dict:
+    """One page of a submission's screenshots with presigned URLs (newest-last, as captured)."""
+    sub = await db.assessment_submissions.find_one(
+        {"assessment_id": ObjectId(assessment_id), "candidate_id": ObjectId(candidate_id)},
+        {"_id": 1},
+    )
+    if not sub:
+        raise NotFoundException(_ERR_SUBMISSION_NOT_FOUND)
+
+    coll, id_field = _screenshots_source(db, version)
+    query: dict[str, Any] = {id_field: sub["_id"]}
+    if version != "current":
+        try:
+            query["version"] = int(version)
+        except ValueError:
+            raise NotFoundException(f"Invalid version: {version!r}") from None
+
+    skip = (page - 1) * page_size
+    doc, total = await asyncio.gather(
+        coll.find_one(query, {"screenshots": {"$slice": [skip, page_size]}}),
+        _count_screenshots(db, sub["_id"], version),
+    )
+    if doc is None and version != "current":
+        raise NotFoundException(f"Version {version} not found for this submission")
+    items = await _resolve_screenshots((doc or {}).get("screenshots", []))
+    return {
+        "screenshots": items,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "has_more": skip + len(items) < total,
     }
 
 
@@ -482,17 +563,20 @@ def _build_candidate_dict(doc: dict | None) -> dict:
 
 async def _resolve_malpractice_events(events: list) -> list:
     """Convert S3 keys in malpractice events to presigned URLs."""
+    keys = ("screen_image_s3_key", "face_image_s3_key", "screen_video_s3_key", "audio_clip_s3_key")
+    urls = await asyncio.gather(*(_resolve_s3_url(ev.get(k)) for ev in events for k in keys))
     resolved = []
-    for ev in events:
+    for i, ev in enumerate(events):
+        screen_img, face_img, video, audio = urls[i * 4 : i * 4 + 4]
         resolved.append(
             {
                 "type": ev.get("type"),
                 "round": ev.get("round"),
                 "timestamp": _iso(ev.get("timestamp")),
-                "screen_image_url": await _resolve_s3_url(ev.get("screen_image_s3_key")),
-                "face_image_url": await _resolve_s3_url(ev.get("face_image_s3_key")),
-                "screen_video_url": await _resolve_s3_url(ev.get("screen_video_s3_key")),
-                "audio_clip_url": await _resolve_s3_url(ev.get("audio_clip_s3_key")),
+                "screen_image_url": screen_img,
+                "face_image_url": face_img,
+                "screen_video_url": video,
+                "audio_clip_url": audio,
                 "is_terminal": ev.get("is_terminal", False),
             }
         )
@@ -501,16 +585,11 @@ async def _resolve_malpractice_events(events: list) -> list:
 
 async def _resolve_screenshots(screenshots: list) -> list:
     """Convert S3 keys in screenshots to presigned URLs."""
-    resolved = []
-    for sc in screenshots:
-        resolved.append(
-            {
-                "url": await _resolve_s3_url(sc.get("s3_key")),
-                "round": sc.get("round"),
-                "taken_at": _iso(sc.get("taken_at")),
-            }
-        )
-    return resolved
+    urls = await asyncio.gather(*(_resolve_s3_url(sc.get("s3_key")) for sc in screenshots))
+    return [
+        {"url": url, "round": sc.get("round"), "taken_at": _iso(sc.get("taken_at"))}
+        for sc, url in zip(screenshots, urls, strict=True)
+    ]
 
 
 async def _resolve_round_question_images(rounds: list) -> list:

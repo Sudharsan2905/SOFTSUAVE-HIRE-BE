@@ -83,6 +83,23 @@ class ReaccessReasonCategory(str, Enum):
     OTHER = "other"
 
 
+class AccessRequestStatus(str, Enum):
+    """Lifecycle of a new-assessment access request (a rejected request is deleted)."""
+
+    PENDING = "pending"
+    APPROVED = "approved"
+
+
+class AccessGateStatus(str, Enum):
+    """What the candidate-facing gate / status endpoint reports."""
+
+    PENDING = "pending"
+    COOLDOWN = "cooldown"
+    APPROVED = "approved"
+    NONE = "none"
+    NOT_REQUIRED = "not_required"
+
+
 class RestrictionMode(str, Enum):
     INCLUDE = "INCLUDE"
     EXCLUDE = "EXCLUDE"

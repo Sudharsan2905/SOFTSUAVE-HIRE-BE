@@ -369,6 +369,8 @@ async def get_candidate_submission_history(
         {
             "$project": {
                 "assessment_name": "$assessment.name",
+                "assessment_id": 1,
+                "workspace_id": "$assessment.workspace_id",
                 "status": 1,
                 "percentage": 1,
                 "started_at": 1,

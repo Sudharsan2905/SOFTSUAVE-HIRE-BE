@@ -1,7 +1,9 @@
 """LiveKit token generation for screen-share monitoring.
 
-Room strategy: one room per workspace (workspace-{workspace_id}).
-Candidates publish screen track only. Admins subscribe to selected candidate.
+Room strategy: one room per candidate submission (submission-{submission_id}).
+A room is pinned to a single LiveKit node, so per-candidate rooms keep each room tiny
+and let the load spread across nodes. Candidates publish their screen track only; an
+admin joins the selected candidate's room to watch.
 """
 
 from bson import ObjectId
@@ -73,6 +75,10 @@ def _make_token(identity: str, room: str, can_publish: bool, can_subscribe: bool
         return ""
 
 
+def room_name_for_submission(submission_id: str) -> str:
+    return f"submission-{submission_id}"
+
+
 async def generate_candidate_token(
     db: AsyncIOMotorDatabase, submission_id: str, candidate_id: str
 ) -> LiveKitTokenResponse:
@@ -81,7 +87,7 @@ async def generate_candidate_token(
     Raises NotFoundException if the submission does not belong to the candidate.
     """
     workspace_id = await _get_workspace_id_for_submission(db, submission_id, candidate_id)
-    room = f"workspace-{workspace_id}"
+    room = room_name_for_submission(submission_id)
     token = _make_token(
         identity=f"candidate-{submission_id}",
         room=room,
@@ -91,9 +97,14 @@ async def generate_candidate_token(
     return LiveKitTokenResponse(token=token, room=room, workspace_id=workspace_id)
 
 
-def generate_admin_token(admin_id: str, workspace_id: str) -> LiveKitTokenResponse:
-    """Generate a LiveKit token for admin to subscribe to screen tracks."""
-    room = f"workspace-{workspace_id}"
+async def resolve_workspace_id(db: AsyncIOMotorDatabase, submission_id: str) -> str:
+    """Workspace that owns a submission (used by the router for access checks)."""
+    return await _get_workspace_id_for_submission(db, submission_id)
+
+
+def generate_admin_token(admin_id: str, submission_id: str) -> LiveKitTokenResponse:
+    """Generate a LiveKit token for an admin to subscribe to one candidate's screen."""
+    room = room_name_for_submission(submission_id)
     token = _make_token(
         identity=f"admin-{admin_id}",
         room=room,

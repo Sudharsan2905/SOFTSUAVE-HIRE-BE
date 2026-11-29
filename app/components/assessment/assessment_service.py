@@ -1,3 +1,4 @@
+import asyncio
 import uuid
 from datetime import UTC, timedelta
 from typing import Any
@@ -162,55 +163,56 @@ async def create_assessment(
 async def get_assessment_stats(db: AsyncIOMotorDatabase, workspace_id: str) -> dict:
     """Return dashboard summary stats for assessments in a workspace."""
     workspace_oid = ObjectId(workspace_id)
-
-    # Count assessments grouped by accessibility mode
-    counts: dict[str, int] = {}
-    async for doc in db.assessments.aggregate(
-        [
-            {"$match": {"workspace_id": workspace_oid, "is_active": True}},
-            {"$group": {"_id": "$accessibility", "count": {"$sum": 1}}},
-        ]
-    ):
-        counts[doc["_id"]] = doc["count"]
-
-    total = sum(counts.values())
-    monitoring = counts.get("monitoring", 0)
-    standard = counts.get("normal", 0)
-
-    # Submissions created in the last 30 days across all workspace assessments
-    assessment_ids = await db.assessments.distinct(
-        "_id", {"workspace_id": workspace_oid, "is_active": True}
-    )
+    base_match = {"workspace_id": workspace_oid, "is_active": True}
     cutoff = utcnow() - timedelta(days=30)
-    submissions_30d = await db.assessment_submissions.count_documents(
-        {"assessment_id": {"$in": assessment_ids}, "created_at": {"$gte": cutoff}}
-    )
 
-    # Candidates actively taking a test right now: IN_PROGRESS only (same definition as the
-    # live-monitoring list). ON_HOLD, PENDING, COMPLETED, TERMINATED and MALPRACTICE are excluded.
-    active_candidate_ids = await db.assessment_submissions.distinct(
-        "candidate_id",
-        {
-            "assessment_id": {"$in": assessment_ids},
-            "status": SubmissionStatus.IN_PROGRESS,
-        },
-    )
-    active_now = len(active_candidate_ids)
+    async def _counts() -> dict[str, int]:
+        out: dict[str, int] = {}
+        async for doc in db.assessments.aggregate(
+            [{"$match": base_match}, {"$group": {"_id": "$accessibility", "count": {"$sum": 1}}}]
+        ):
+            out[doc["_id"]] = doc["count"]
+        return out
 
-    # Average completion % across all completed submissions
-    avg_completion = 0
-    async for doc in db.assessment_submissions.aggregate(
-        [
-            {"$match": {"assessment_id": {"$in": assessment_ids}, "status": "completed"}},
-            {"$group": {"_id": None, "avg_pct": {"$avg": "$percentage"}}},
-        ]
-    ):
-        avg_completion = round(doc.get("avg_pct") or 0)
+    async def _submission_figures() -> tuple[int, int, int]:
+        """(submissions_30d, active_now, avg_completion) for the workspace's assessments."""
+        assessment_ids = await db.assessments.distinct("_id", base_match)
+        in_ws = {"$in": assessment_ids}
+
+        async def _avg() -> int:
+            async for doc in db.assessment_submissions.aggregate(
+                [
+                    {"$match": {"assessment_id": in_ws, "status": "completed"}},
+                    {"$group": {"_id": None, "avg_pct": {"$avg": "$percentage"}}},
+                ]
+            ):
+                return round(doc.get("avg_pct") or 0)
+            return 0
+
+        # Independent queries — run together instead of one round trip after another.
+        recent, active_ids, avg = await asyncio.gather(
+            db.assessment_submissions.count_documents(
+                {"assessment_id": in_ws, "created_at": {"$gte": cutoff}}
+            ),
+            # Candidates actively taking a test right now: IN_PROGRESS only (same definition as
+            # the live-monitoring list); ON_HOLD, PENDING and finished states are excluded.
+            db.assessment_submissions.distinct(
+                "candidate_id",
+                {"assessment_id": in_ws, "status": SubmissionStatus.IN_PROGRESS},
+            ),
+            _avg(),
+        )
+        return recent, len(active_ids), avg
+
+    counts, (submissions_30d, active_now, avg_completion) = await asyncio.gather(
+        _counts(), _submission_figures()
+    )
+    total = sum(counts.values())
 
     return {
         "total": total,
-        "monitoring": monitoring,
-        "standard": standard,
+        "monitoring": counts.get("monitoring", 0),
+        "standard": counts.get("normal", 0),
         "active_now": active_now,
         "submissions_30d": submissions_30d,
         "avg_completion": avg_completion,
@@ -258,11 +260,13 @@ async def get_submission_stats(db: AsyncIOMotorDatabase, assessment_id: str) -> 
     )
     base = {"assessment_id": assessment_oid, "is_active": {"$ne": False}}
     result["pass_percentage"] = pass_percentage
-    result["passed"] = await db.assessment_submissions.count_documents(
-        {**base, **result_query(pass_percentage, passed=True)}
-    )
-    result["failed"] = await db.assessment_submissions.count_documents(
-        {**base, **result_query(pass_percentage, passed=False)}
+    result["passed"], result["failed"] = await asyncio.gather(
+        db.assessment_submissions.count_documents(
+            {**base, **result_query(pass_percentage, passed=True)}
+        ),
+        db.assessment_submissions.count_documents(
+            {**base, **result_query(pass_percentage, passed=False)}
+        ),
     )
 
     return result
@@ -297,10 +301,18 @@ async def get_assessments(
         ["name", "created_at", "updated_at"],
     )
 
+    # One grouped query for the whole page instead of one count per assessment.
+    counts: dict[Any, int] = {}
+    if docs:
+        async for row in db.assessment_submissions.aggregate(
+            [
+                {"$match": {"assessment_id": {"$in": [d["_id"] for d in docs]}}},
+                {"$group": {"_id": "$assessment_id", "n": {"$sum": 1}}},
+            ]
+        ):
+            counts[row["_id"]] = row["n"]
     for doc in docs:
-        doc["submission_count"] = await db.assessment_submissions.count_documents(
-            {"assessment_id": doc["_id"]}
-        )
+        doc["submission_count"] = counts.get(doc["_id"], 0)
         doc["pass_percentage"] = effective_pass_percentage(doc)
 
     return {

@@ -26,6 +26,7 @@ from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase
 
 from app.common.constants.app_constants import SubmissionStatus
 from app.common.utils import utcnow
+from app.components.access_requests import access_request_service
 from app.components.candidate import candidate_service, timing
 from app.components.scheduler.lease import acquire_lease, release_lease
 from app.components.scheduler.runtime import on_main_loop
@@ -273,7 +274,8 @@ EXIT_INFRA = 2  # could not even connect / acquire the lease
 
 
 async def run_cycle(db: AsyncIOMotorDatabase) -> dict:
-    """One reaper cycle, no lease: auto-submit overdue -> ON_HOLD sweep -> rescore retry.
+    """One reaper cycle, no lease: auto-submit overdue -> ON_HOLD sweep -> rescore retry ->
+    purge expired access requests.
 
     Every step runs even if an earlier one fails; failures are collected, not raised, so
     one bad step never starves the others.  Returns ``{"counts": {...}, "errors": {...}}``.
@@ -282,6 +284,7 @@ async def run_cycle(db: AsyncIOMotorDatabase) -> dict:
         ("auto_submitted", reap_expired_submissions),
         ("held", sweep_stale_sessions_on_hold),
         ("rescored", rescore_unscored_submissions),
+        ("access_requests_purged", access_request_service.purge_expired),
     )
     counts: dict[str, int] = {}
     errors: dict[str, str] = {}

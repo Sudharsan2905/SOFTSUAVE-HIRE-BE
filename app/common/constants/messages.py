@@ -101,12 +101,21 @@ class SuccessMessages:
     NOTIFICATION_DELETED = "Notification deleted"
     UNREAD_COUNT_RETRIEVED = "Unread count retrieved"
 
+    # Access requests
+    ACCESS_REQUESTS_RETRIEVED = "Access requests retrieved"
+    ACCESS_REQUEST_COUNT_RETRIEVED = "Pending access request count retrieved"
+    ACCESS_REQUEST_APPROVED = "Access request approved"
+    ACCESS_REQUEST_REJECTED = "Access request rejected"
+    ACCESS_REQUEST_STATUS_RETRIEVED = "Access request status retrieved"
+    ACCESS_REQUEST_PENDING = "Approval required. Your request has been sent to an administrator."
+
     # Export / generation
     EXPORT_READY = "Export data retrieved"
     TOKEN_GENERATED = "Token generated"  # noqa: S105  # nosec B105
 
 
 class ErrorMessages:
+    ACCESS_REQUEST_NOT_FOUND = "This request has already been handled or has expired"
     # Auth
     INVALID_CREDENTIALS = "Invalid credentials"
     TOKEN_EXPIRED = "Token has expired"  # noqa: S105  # nosec B105

@@ -225,16 +225,16 @@ class TestTenantIsolation:
         url = "/api/live-interviews/livekit-token"
         h = _tok(world["adm_a"])
         assert (
-            client.post(url, headers=h, json={"workspace_id": str(world["ws_b"])}).status_code
+            client.post(url, headers=h, json={"submission_id": str(world["sub_b"])}).status_code
             == 404
         )
         assert (
-            client.post(url, headers=h, json={"workspace_id": str(world["ws_a"])}).status_code
+            client.post(url, headers=h, json={"submission_id": str(world["sub_a"])}).status_code
             == 200
         )
         hs = _tok(world["sup"])
         assert (
-            client.post(url, headers=hs, json={"workspace_id": str(world["ws_b"])}).status_code
+            client.post(url, headers=hs, json={"submission_id": str(world["sub_b"])}).status_code
             == 200
         )
 
@@ -606,7 +606,7 @@ class TestRevocation:
         # mongomock has no arrayFilters (used to sync the role into workspace members)
         with patch("mongomock.collection.Collection.update_many", MagicMock()):
             for change in (
-                {"password": "NewPassw0rd!"},
+                {"password": "NewPassw0rd!"},  # pragma: allowlist secret
                 {"role": UserRole.SUPER_ADMIN},
                 {"is_active": False},
             ):
@@ -755,7 +755,9 @@ class TestErrorHandling:
 
         @app.get("/api/_boom")
         async def boom() -> dict:
-            raise RuntimeError("mongodb://user:secret@10.0.0.5 stack details")
+            raise RuntimeError(
+                "mongodb://user:secret@10.0.0.5 stack details"  # pragma: allowlist secret
+            )
 
         r = TestClient(app, raise_server_exceptions=False).get("/api/_boom")
         assert r.status_code == 500

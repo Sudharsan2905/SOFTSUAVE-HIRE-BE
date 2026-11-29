@@ -1,11 +1,14 @@
 from typing import Annotated
 
 from fastapi import BackgroundTasks, File, Form, Query, Request, UploadFile
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
 from app.common import uploads
 from app.common.constants.app_constants import MalpracticeType
 from app.common.constants.messages import SuccessMessages
 from app.common.exceptions import NotFoundException, ValidationException
+from app.common.response_models.access_request_responses import CandidateAccessStateResponse
 from app.common.response_models.candidate_responses import (
     AnswerSavedResponse,
     MalpracticeRecordResponse,
@@ -17,7 +20,7 @@ from app.common.responses import ApiResponse, success_response
 from app.common.router import DefaultResponseRouter
 from app.components.assessment.access import is_super_admin, member_workspace_ids
 from app.components.auth.auth_dependencies import AdminUser, CurrentUser
-from app.components.candidate import candidate_service
+from app.components.candidate import candidate_service, direct_upload
 from app.components.candidate.candidate_schemas import FinishRoundRequest, SubmitAnswerRequest
 from app.core.dependencies import DB
 from app.core.limiter import limiter
@@ -42,9 +45,35 @@ async def get_assessment(
     share_link: str,
     db: DB,
     current_user: CurrentUser,
-) -> dict:
-    result = await candidate_service.get_candidate_assessment(db, share_link)
+) -> dict | JSONResponse:
+    result = await candidate_service.get_candidate_assessment(db, share_link, current_user["_id"])
+    if result.get("access_request"):
+        return _approval_required(result)
     return success_response(SuccessMessages.ASSESSMENT_PAGE_RETRIEVED, result)
+
+
+def _approval_required(result: dict) -> JSONResponse:
+    """202: the request was captured (or is cooling down) — no assessment data is returned."""
+    return JSONResponse(
+        status_code=202,
+        content=success_response(SuccessMessages.ACCESS_REQUEST_PENDING, result),
+    )
+
+
+@router.get(
+    "/assessment/{share_link}/access-request",
+    response_model=ApiResponse[CandidateAccessStateResponse],
+)
+@limiter.limit("30/minute")
+async def get_access_request_status(
+    request: Request,
+    share_link: str,
+    db: DB,
+    current_user: CurrentUser,
+) -> dict:
+    """Polled by the candidate's waiting screen. Read-only: never creates a request."""
+    result = await candidate_service.get_access_request_status(db, share_link, current_user["_id"])
+    return success_response(SuccessMessages.ACCESS_REQUEST_STATUS_RETRIEVED, result)
 
 
 @router.post("/assessment/{share_link}/start")
@@ -54,8 +83,10 @@ async def start_assessment(
     share_link: str,
     db: DB,
     current_user: CurrentUser,
-) -> dict:
+) -> dict | JSONResponse:
     result = await candidate_service.start_assessment(db, share_link, current_user["_id"])
+    if result.get("access_request"):
+        return _approval_required(result)
     return success_response(SuccessMessages.ASSESSMENT_STARTED, result)
 
 
@@ -128,6 +159,92 @@ async def save_screenshot(
     )
     await candidate_service.save_screenshot(db, submission_id, current_user["_id"], content, mime)
     return success_response(SuccessMessages.SCREENSHOT_SAVED)
+
+
+class DirectUploadRequest(BaseModel):
+    size: int
+    content_type: str
+    sha256: str  # base64-encoded SHA-256 digest of the file
+
+
+class MediaUploadRequest(DirectUploadRequest):
+    kind: str  # "video_chunk" | "audio_clip"
+
+
+class ConfirmUploadRequest(BaseModel):
+    ticket_id: str
+
+
+class ConfirmMediaRequest(ConfirmUploadRequest):
+    kind: str
+
+
+@router.post("/submission/{submission_id}/screenshot/upload-url")
+@limiter.limit("30/minute")
+async def screenshot_upload_url(
+    request: Request,
+    submission_id: str,
+    db: DB,
+    current_user: CurrentUser,
+    body: DirectUploadRequest,
+) -> dict:
+    """Single-use pre-signed S3 PUT so the screenshot bypasses the API servers."""
+    data = await direct_upload.request_screenshot_ticket(
+        db, submission_id, current_user["_id"], body.size, body.content_type, body.sha256
+    )
+    return success_response("Upload URL issued", data)
+
+
+@router.post("/submission/{submission_id}/screenshot/confirm")
+@limiter.limit("30/minute")
+async def screenshot_confirm(
+    request: Request,
+    submission_id: str,
+    db: DB,
+    current_user: CurrentUser,
+    body: ConfirmUploadRequest,
+) -> dict:
+    await direct_upload.confirm_screenshot(db, submission_id, current_user["_id"], body.ticket_id)
+    return success_response(SuccessMessages.SCREENSHOT_SAVED)
+
+
+@router.post("/submission/{submission_id}/malpractice/{event_index}/media/upload-url")
+@limiter.limit("20/minute")
+async def media_upload_url(
+    request: Request,
+    submission_id: str,
+    event_index: int,
+    db: DB,
+    current_user: CurrentUser,
+    body: MediaUploadRequest,
+) -> dict:
+    data = await direct_upload.request_media_ticket(
+        db,
+        submission_id,
+        event_index,
+        current_user["_id"],
+        body.kind,
+        body.size,
+        body.content_type,
+        body.sha256,
+    )
+    return success_response("Upload URL issued", data)
+
+
+@router.post("/submission/{submission_id}/malpractice/{event_index}/media/confirm")
+@limiter.limit("20/minute")
+async def media_confirm(
+    request: Request,
+    submission_id: str,
+    event_index: int,
+    db: DB,
+    current_user: CurrentUser,
+    body: ConfirmMediaRequest,
+) -> dict:
+    await direct_upload.confirm_media(
+        db, submission_id, current_user["_id"], body.ticket_id, body.kind
+    )
+    return success_response(SuccessMessages.MALPRACTICE_MEDIA_UPLOADED)
 
 
 @router.post(
@@ -280,10 +397,11 @@ async def get_live_interviews(
     current_user: AdminUser,
     search: Annotated[str | None, Query()] = None,
     monitoring_type: Annotated[str | None, Query()] = None,
-    sort_by: Annotated[str, Query()] = "started_at",
+    sort_by: Annotated[str, Query()] = "malpractice_count",
     sort_order: Annotated[str, Query()] = "desc",
     page: Annotated[int, Query(ge=1)] = 1,
-    page_size: Annotated[int, Query(ge=1, le=100)] = 20,
+    # Live monitoring loads the whole live set in one request (no pagination UI).
+    page_size: Annotated[int, Query(ge=1, le=5000)] = 20,
 ) -> dict:
     workspace_ids = None if is_super_admin(current_user) else member_workspace_ids(current_user)
     result = await candidate_service.get_live_interviews(

@@ -92,4 +92,5 @@ class CandidateSubmissionResponse(BaseModel):
     rounds: list[RoundDataResponse]
     malpractice_events: list[MalpracticeEventResponse]
     screenshots: list[ScreenshotResponse]
+    screenshot_count: int = 0
     monitoring_details: MonitoringDetailsResponse | None = None
