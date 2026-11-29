@@ -208,3 +208,57 @@ async def delete(s3_key: str) -> None:
         Bucket=settings.S3_BUCKET_NAME,
         Key=s3_key,
     )
+
+
+# ---------------------------------------------------------------------------
+# Direct-to-S3 uploads (browser PUTs straight to S3; the API never sees the bytes)
+# ---------------------------------------------------------------------------
+
+
+async def create_presigned_put(
+    s3_key: str,
+    content_type: str,
+    size: int,
+    sha256_b64: str,
+    expires_in: int = 300,
+) -> str:
+    """Pre-signed PUT URL bound to an exact content type, size and SHA-256.
+
+    ContentLength and ChecksumSHA256 are part of the signature, so S3 itself rejects any
+    body whose size or digest differs from what the API approved.
+    """
+    s3 = await _get_client()
+    url: str = await s3.generate_presigned_url(
+        ClientMethod="put_object",
+        Params={
+            "Bucket": settings.S3_BUCKET_NAME,
+            "Key": s3_key,
+            "ContentType": content_type,
+            "ContentLength": size,
+            "ChecksumSHA256": sha256_b64,
+        },
+        ExpiresIn=expires_in,
+    )
+    return url
+
+
+async def head(s3_key: str) -> dict | None:
+    """Object metadata (size + stored SHA-256), or None if the object does not exist."""
+    s3 = await _get_client()
+    try:
+        res: dict = await s3.head_object(
+            Bucket=settings.S3_BUCKET_NAME, Key=s3_key, ChecksumMode="ENABLED"
+        )
+    except s3.exceptions.ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") in {"404", "NoSuchKey", "NotFound"}:
+            return None
+        raise
+    return res
+
+
+async def get_head_bytes(s3_key: str, n: int = 16) -> bytes:
+    """First ``n`` bytes of an object (for magic-byte sniffing)."""
+    s3 = await _get_client()
+    res = await s3.get_object(Bucket=settings.S3_BUCKET_NAME, Key=s3_key, Range=f"bytes=0-{n - 1}")
+    data: bytes = await res["Body"].read()
+    return data

@@ -51,6 +51,12 @@ class Settings(BaseSettings):
     REAPER_GRACE_SECONDS: int = 60
     REAPER_BATCH_SIZE: int = 200
     REAPER_SCORING_CONCURRENCY: int = 5
+    # New-assessment approval: a candidate who already has assessments must be approved by an
+    # admin before opening another one. Pending requests expire after ACCESS_REQUEST_TTL_DAYS
+    # and an approved grant is purged ACCESS_REQUEST_TTL_DAYS after approval (reaper cron).
+    ACCESS_APPROVAL_ENABLED: bool = True
+    ACCESS_REQUEST_TTL_DAYS: int = 15
+    ACCESS_REQUEST_COOLDOWN_MINUTES: int = 30  # wait after a rejection before asking again
     USER_CACHE_TTL_SECONDS: int = 5  # 0 disables the authenticated-user cache
     # Mongo pool
     MONGO_MAX_POOL_SIZE: int = 200

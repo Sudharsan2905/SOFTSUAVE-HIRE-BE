@@ -53,3 +53,4 @@ repos:
           - motor==3.7.1
           - pymongo==4.17.0
           - slowapi==0.1.9
+          - types-redis

@@ -2,6 +2,7 @@
 
 from typing import Annotated
 
+from bson import ObjectId
 from fastapi import Body
 
 from app.common.constants.messages import SuccessMessages
@@ -23,10 +24,13 @@ livekit_router = DefaultResponseRouter()
 async def get_admin_livekit_token(
     db: DB,
     current_user: AdminUser,
-    workspace_id: Annotated[str, Body(embed=True)],
+    submission_id: Annotated[str, Body(embed=True)],
 ) -> dict:
-    """Generate a LiveKit token for an admin to watch a workspace's candidates."""
+    """Generate a LiveKit token for an admin to watch one candidate's screen."""
+    if not ObjectId.is_valid(submission_id):
+        raise NotFoundException("Submission not found")
+    workspace_id = await livekit_service.resolve_workspace_id(db, submission_id)
     if not can_access_workspace(current_user, workspace_id):
-        raise NotFoundException("Workspace not found")
-    result = livekit_service.generate_admin_token(current_user["_id"], workspace_id)
+        raise NotFoundException("Submission not found")
+    result = livekit_service.generate_admin_token(current_user["_id"], submission_id)
     return success_response(SuccessMessages.LIVEKIT_TOKEN_GENERATED, result)

@@ -70,6 +70,8 @@ async def get_score_filter(
     sort_order: Annotated[Literal["asc", "desc"], Query()] = "desc",
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
+    from_date: Annotated[str | None, Query()] = None,
+    to_date: Annotated[str | None, Query()] = None,
 ) -> dict:
     # Every id must be an active assessment of this workspace (all-or-nothing, else 404).
     assessment_oids = await verify_assessments_in_workspace(db, workspace_id, assessment_ids)
@@ -83,6 +85,8 @@ async def get_score_filter(
         sort_order,
         page,
         page_size,
+        from_date,
+        to_date,
     )
     return success_response(SuccessMessages.SCORE_FILTER_RETRIEVED, data)
 
@@ -99,10 +103,20 @@ async def export_score_filter(
     search: Annotated[str | None, Query()] = None,
     sort_by: Annotated[Literal["percentage", "name"], Query()] = "percentage",
     sort_order: Annotated[Literal["asc", "desc"], Query()] = "desc",
+    from_date: Annotated[str | None, Query()] = None,
+    to_date: Annotated[str | None, Query()] = None,
 ) -> dict:
     assessment_oids = await verify_assessments_in_workspace(db, workspace_id, assessment_ids)
     data = await score_filter_service.export_score_filter(
-        db, assessment_oids, pass_percentage, result, search, sort_by, sort_order
+        db,
+        assessment_oids,
+        pass_percentage,
+        result,
+        search,
+        sort_by,
+        sort_order,
+        from_date,
+        to_date,
     )
     return success_response(SuccessMessages.EXPORT_READY, data)
 
@@ -394,6 +408,29 @@ async def get_candidate_submission(
 
     result = await version_service.get_candidate_submission(
         db, assessment_id, candidate_id, version
+    )
+    return success_response(SuccessMessages.SUBMISSION_RETRIEVED, result)
+
+
+@router.get(
+    "/{assessment_id}/candidates/{candidate_id}/submission/screenshots",
+    dependencies=[CandidateGuard],
+)
+async def get_candidate_screenshots(
+    workspace_id: str,
+    assessment_id: str,
+    candidate_id: str,
+    db: DB,
+    current_user: AdminUser,
+    version: Annotated[str, Query()] = "current",
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 24,
+) -> dict:
+    """One page of screenshots, loaded when the Screenshots tab is opened."""
+    from app.components.version_history import version_service
+
+    result = await version_service.get_candidate_screenshots(
+        db, assessment_id, candidate_id, version, page, page_size
     )
     return success_response(SuccessMessages.SUBMISSION_RETRIEVED, result)
 

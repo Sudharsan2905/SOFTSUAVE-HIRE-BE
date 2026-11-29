@@ -15,6 +15,7 @@ Admin-facing only: never add this to candidate payloads.
 """
 
 import re
+from datetime import datetime
 from typing import Any
 
 from bson import ObjectId
@@ -30,15 +31,42 @@ INCOMPLETE = "incomplete"
 _MAX_SUBMISSIONS = 50_000  # safety cap: at most 10 assessments x their candidates
 
 _ERR_PERCENTAGE_REQUIRED = "pass_percentage is required to filter by passed or failed"
+_ERR_DATE = "from_date and to_date must be dates in YYYY-MM-DD format"
 
 
-async def _fetch_submissions(db: AsyncIOMotorDatabase, assessment_oids: list[ObjectId]) -> list:
+def _started_at_range(from_date: str | None, to_date: str | None) -> dict | None:
+    """Mongo range on ``started_at`` for the start-date filter; ``to_date`` covers its whole day.
+
+    Raises:
+        ValidationException: If a date is not a valid ISO date.
+    """
+    bounds: dict[str, datetime] = {}
+    try:
+        if from_date:
+            bounds["$gte"] = datetime.fromisoformat(from_date)
+        if to_date:
+            bounds["$lte"] = datetime.fromisoformat(to_date).replace(
+                hour=23, minute=59, second=59, microsecond=999999
+            )
+    except ValueError as exc:
+        raise ValidationException(_ERR_DATE) from exc
+    return bounds or None
+
+
+async def _fetch_submissions(
+    db: AsyncIOMotorDatabase,
+    assessment_oids: list[ObjectId],
+    started_range: dict | None = None,
+) -> list:
     """Lean projection of the selected assessments' submissions (no question text or answers).
 
     Each round is reduced to its score and question count, which is all an entry needs.
     """
+    match: dict[str, Any] = {"assessment_id": {"$in": assessment_oids}, "is_active": {"$ne": False}}
+    if started_range:
+        match["started_at"] = started_range
     pipeline: list[dict[str, Any]] = [
-        {"$match": {"assessment_id": {"$in": assessment_oids}, "is_active": {"$ne": False}}},
+        {"$match": match},
         {
             "$project": {
                 "candidate_id": 1,
@@ -184,6 +212,8 @@ async def _query_entries(
     search: str | None,
     sort_by: str,
     sort_order: str,
+    from_date: str | None = None,
+    to_date: str | None = None,
 ) -> tuple[dict[ObjectId, str], dict, list[dict]]:
     """Every matching entry, sorted: ``(assessment names, summary, entries)``.
 
@@ -198,7 +228,9 @@ async def _query_entries(
             len(assessment_oids)
         )
     }
-    submissions = await _fetch_submissions(db, assessment_oids)
+    submissions = await _fetch_submissions(
+        db, assessment_oids, _started_at_range(from_date, to_date)
+    )
     entries = [_build_entry(sub, names, pass_percentage) for sub in submissions]
     await _attach_candidates(db, entries)
     if search and search.strip():
@@ -222,6 +254,8 @@ async def get_score_filter(
     sort_order: str,
     page: int,
     page_size: int,
+    from_date: str | None = None,
+    to_date: str | None = None,
 ) -> dict:
     """One page of flat entries across ``assessment_oids`` (already tenant-verified).
 
@@ -229,7 +263,15 @@ async def get_score_filter(
         ValidationException: If a passed/failed filter is asked for without a pass percentage.
     """
     names, summary, entries = await _query_entries(
-        db, assessment_oids, pass_percentage, result, search, sort_by, sort_order
+        db,
+        assessment_oids,
+        pass_percentage,
+        result,
+        search,
+        sort_by,
+        sort_order,
+        from_date,
+        to_date,
     )
     skip, limit = paginate_query(page, page_size)
     return {
@@ -249,6 +291,8 @@ async def export_score_filter(
     search: str | None,
     sort_by: str,
     sort_order: str,
+    from_date: str | None = None,
+    to_date: str | None = None,
 ) -> list[dict]:
     """Every matching entry (no paging) in a flat format suitable for Excel export.
 
@@ -258,7 +302,15 @@ async def export_score_filter(
         ValidationException: If a passed/failed filter is asked for without a pass percentage.
     """
     _, _, entries = await _query_entries(
-        db, assessment_oids, pass_percentage, result, search, sort_by, sort_order
+        db,
+        assessment_oids,
+        pass_percentage,
+        result,
+        search,
+        sort_by,
+        sort_order,
+        from_date,
+        to_date,
     )
     return [
         {

@@ -7,6 +7,7 @@ from app.common.exception_handlers import register_exception_handlers
 from app.common.middleware.body_limit import BodySizeLimitMiddleware
 from app.common.middleware.logging_middleware import RequestLoggingMiddleware
 from app.common.responses import ApiResponse, error_response, success_response
+from app.components.access_requests.access_request_router import router as access_request_router
 from app.components.assessment.assessment_router import public_router as assessment_public_router
 from app.components.assessment.assessment_router import router as assessment_router
 from app.components.auth.auth_router import router as auth_router
@@ -65,6 +66,7 @@ def create_application() -> FastAPI:
     app.include_router(assessment_public_router, prefix="/api", tags=["Assessments"])
     app.include_router(notification_router, prefix="/api/notifications", tags=["Notifications"])
     app.include_router(livekit_router, prefix="/api", tags=["LiveKit"])
+    app.include_router(access_request_router, prefix="/api", tags=["Access Requests"])
 
     @app.get("/api/health", response_model=ApiResponse, tags=["Health"])
     async def health(request: Request) -> dict:

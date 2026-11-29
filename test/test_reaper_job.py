@@ -100,13 +100,23 @@ class TestStepFailureIsolation:
             summary = await submission_reaper.run_once(db)
         assert summary["status"] == "failed"
         assert "ValueError: boom" in summary["errors"]["auto_submitted"]
-        assert summary["counts"] == {"auto_submitted": 0, "held": 3, "rescored": 2}
+        assert summary["counts"] == {
+            "auto_submitted": 0,
+            "held": 3,
+            "rescored": 2,
+            "access_requests_purged": 0,
+        }
         assert ran == ["held", "rescored"]
 
     async def test_all_steps_ok_summary(self, db):
         summary = await submission_reaper.run_once(db)
         assert summary["status"] == "ok" and summary["errors"] == {}
-        assert set(summary["counts"]) == {"auto_submitted", "held", "rescored"}
+        assert set(summary["counts"]) == {
+            "auto_submitted",
+            "held",
+            "rescored",
+            "access_requests_purged",
+        }
         assert "duration_ms" in summary
 
 

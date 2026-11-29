@@ -102,3 +102,49 @@ async def delete_notification(
     result = await db.notifications.delete_one({"_id": notification_id, "user_id": user_id})
     if result.deleted_count == 0:
         raise NotFoundException("Notification not found")
+
+
+async def create_notifications(
+    db: AsyncIOMotorDatabase,
+    user_ids: list[str],
+    type_: str,
+    title: str,
+    message: str,
+    link: str | None = None,
+    ref_type: str | None = None,
+    ref_id: str | None = None,
+) -> int:
+    """Create the same notification for many users in one write.
+
+    ``ref_type``/``ref_id`` tie the notifications to a domain object so they can be removed
+    together (see ``delete_by_ref``). Returns how many were created.
+    """
+    if not user_ids:
+        return 0
+    now = datetime.now(UTC)
+    docs = []
+    for user_id in user_ids:
+        doc = {
+            "_id": generate_uuid(),
+            "user_id": user_id,
+            "type": type_,
+            "title": title,
+            "message": message,
+            "link": link,
+            "is_read": False,
+            "read_at": None,
+            "created_at": now,
+        }
+        if ref_type and ref_id:
+            doc.update({"ref_type": ref_type, "ref_id": ref_id})
+        docs.append(doc)
+    await db.notifications.insert_many(docs)
+    return len(docs)
+
+
+async def delete_by_ref(db: AsyncIOMotorDatabase, ref_type: str, ref_ids: list[str]) -> int:
+    """Remove every notification attached to the given domain objects (any recipient)."""
+    if not ref_ids:
+        return 0
+    result = await db.notifications.delete_many({"ref_type": ref_type, "ref_id": {"$in": ref_ids}})
+    return int(result.deleted_count)

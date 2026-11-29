@@ -78,6 +78,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 async def _create_indexes(db: AsyncIOMotorDatabase) -> None:
     await db.users.create_index([("email", ASCENDING)], unique=True)
+    await db.upload_tickets.create_index([("expires_at", ASCENDING)], expireAfterSeconds=0)
     await db.users.create_index([("role", ASCENDING)])
     await db.users.create_index([("phone", ASCENDING)], sparse=True)
 
@@ -127,6 +128,25 @@ async def _create_indexes(db: AsyncIOMotorDatabase) -> None:
     )
     await db.assessment_version_history.create_index(
         [("candidate_id", ASCENDING), ("assessment_id", ASCENDING)]
+    )
+
+    # New-assessment approval: one request per (candidate, assessment); admin list; purge sweep.
+    await db.assessment_access_requests.create_index(
+        [("candidate_id", ASCENDING), ("assessment_id", ASCENDING)], unique=True
+    )
+    await db.assessment_access_requests.create_index(
+        [("workspace_id", ASCENDING), ("status", ASCENDING), ("created_at", ASCENDING)]
+    )
+    await db.assessment_access_requests.create_index([("expires_at", ASCENDING)])
+    await db.assessment_access_requests.create_index([("assessment_id", ASCENDING)])
+    await db.assessment_access_cooldowns.create_index(
+        [("candidate_id", ASCENDING), ("assessment_id", ASCENDING)], unique=True
+    )
+    await db.assessment_access_cooldowns.create_index(
+        [("expires_at", ASCENDING)], expireAfterSeconds=0
+    )
+    await db.notifications.create_index(
+        [("ref_type", ASCENDING), ("ref_id", ASCENDING)], sparse=True
     )
 
     await db.assessment_shares.create_index([("assessment_id", ASCENDING)])

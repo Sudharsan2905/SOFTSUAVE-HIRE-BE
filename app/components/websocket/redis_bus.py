@@ -65,7 +65,7 @@ class RedisBus:
 
             # Bounded, blocking pool: a reconnect storm queues briefly instead of opening
             # thousands of sockets (or failing with "too many connections").
-            pool = aioredis.BlockingConnectionPool.from_url(
+            pool: Any = aioredis.BlockingConnectionPool.from_url(
                 self.url,
                 decode_responses=True,
                 max_connections=settings.REDIS_MAX_CONNECTIONS,

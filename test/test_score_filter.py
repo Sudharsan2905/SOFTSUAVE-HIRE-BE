@@ -1,5 +1,7 @@
 """Score Filter: a flat list of submissions across several assessments, judged against one mark."""
 
+from datetime import datetime
+
 import pytest
 from bson import ObjectId
 from fastapi.testclient import TestClient
@@ -70,6 +72,8 @@ def _args(**kw):
         "search": None,
         "sort_by": "percentage",
         "sort_order": "desc",
+        "from_date": None,
+        "to_date": None,
         **kw,
     }
 
@@ -104,6 +108,49 @@ async def two(db, workspace, super_admin):
     a = await _assessment(db, workspace, super_admin, "Python")
     b = await _assessment(db, workspace, super_admin, "SQL")
     return a["id"], b["id"]
+
+
+# ── start-date filter ────────────────────────────────────────────────────────
+
+
+class TestStartDateFilter:
+    async def _seed(self, db, two):
+        a, _ = two
+        for name, day in (("Early", 1), ("Mid", 15), ("Late", 28)):
+            cand = await _candidate(db, name)
+            await _sub(db, a, cand, 5, 10, started_at=datetime(2026, 11, day, 14, 30))
+        return a
+
+    async def test_from_and_to_date_are_inclusive_whole_days(self, db, two):
+        a = await self._seed(db, two)
+
+        data = await _run(db, [a], from_date="2026-11-15", to_date="2026-11-28")
+        assert sorted(n for n, _ in _pairs(data)) == ["Late", "Mid"]
+        assert data["summary"]["total"] == 2
+
+    async def test_only_from_date(self, db, two):
+        a = await self._seed(db, two)
+        data = await _run(db, [a], from_date="2026-11-16")
+        assert [n for n, _ in _pairs(data)] == ["Late"]
+
+    async def test_only_to_date(self, db, two):
+        a = await self._seed(db, two)
+        data = await _run(db, [a], to_date="2026-11-01")
+        assert [n for n, _ in _pairs(data)] == ["Early"]
+
+    async def test_no_dates_lists_everyone(self, db, two):
+        a = await self._seed(db, two)
+        assert (await _run(db, [a]))["summary"]["total"] == 3
+
+    async def test_export_uses_the_same_range(self, db, two):
+        a = await self._seed(db, two)
+        rows = await _export(db, [a], from_date="2026-11-15", to_date="2026-11-15")
+        assert [r["name"] for r in rows] == ["Mid"]
+
+    async def test_invalid_date_is_rejected(self, db, two):
+        a, _ = two
+        with pytest.raises(ValidationException):
+            await _run(db, [a], from_date="not-a-date")
 
 
 # ── flat entries ─────────────────────────────────────────────────────────────
@@ -681,6 +728,19 @@ class TestRoute:
         assert (top["score"], top["total"]) == (9, 10)
         assert top["status"] == "completed"
         assert top["result"] == "passed"
+
+    def test_start_date_filter_over_http(self, client, world):
+        future = client.get(
+            _url(world["ws_a"], [world["a1"]], from_date="2999-01-01"),
+            headers=_auth(world["adm_a"]),
+        )
+        assert future.status_code == 200, future.text
+        assert future.json()["data"]["entries"] == []
+
+        bad = client.get(
+            _url(world["ws_a"], [world["a1"]], to_date="nope"), headers=_auth(world["adm_a"])
+        )
+        assert bad.status_code == 422
 
     def test_lists_a_candidate_once_per_assessment(self, client, world):
         r = client.get(
