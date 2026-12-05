@@ -62,6 +62,13 @@ _SCREEN_BEHAVIORAL_EVENTS = {
 }
 _VIDEO_EVENTS = {"FACE_ABSENCE", "MULTIPLE_FACES", "EYE_DIRECTION"}
 _AUDIO_EVENTS = {"AUDIO_VIOLATION", "SPEAKING", "BACKGROUND_NOISE"}
+# Video / noise violations are recorded with their evidence (visible to admins) but never
+# count toward the 3-strike termination.
+_UNCOUNTED_EVENTS = _VIDEO_EVENTS | _AUDIO_EVENTS
+
+
+def _counts_toward_strikes(malpractice_type: str) -> bool:
+    return malpractice_type.upper() not in _UNCOUNTED_EVENTS
 
 
 _PUBLIC_ASSESSMENT_HIDDEN_FIELDS = (
@@ -1030,26 +1037,35 @@ async def _record_malpractice_event(
     submission_id: str,
     event_data: dict,
     now: Any,
+    counted: bool = True,
 ) -> dict | None:
-    """Atomically bump the strike counter and append the event.
+    """Atomically append the event, bumping the strike counter only when ``counted``.
 
     ``$inc`` + ``$push`` in a single update means concurrent violations can neither
-    under-count strikes nor collide on ``event_index`` (== new_count - 1).  Returns the
-    updated counters, or None if the submission is no longer active.
+    under-count strikes nor collide on ``event_index``.  Returns the updated counters plus
+    ``event_index`` (position of the new event), or None if the submission is no longer active.
     """
+    update: dict = {
+        "$push": {"malpractice_events": event_data},
+        "$set": {"updated_at": now},
+    }
+    if counted:
+        update["$inc"] = {"malpractice_count": 1}
     updated: dict | None = await db.assessment_submissions.find_one_and_update(
         {
             "_id": ObjectId(submission_id),
             "status": {"$in": [SubmissionStatus.IN_PROGRESS, SubmissionStatus.ON_HOLD]},
         },
-        {
-            "$inc": {"malpractice_count": 1},
-            "$push": {"malpractice_events": event_data},
-            "$set": {"updated_at": now},
+        update,
+        projection={
+            "malpractice_count": 1,
+            "current_round": 1,
+            "malpractice_events.type": 1,
         },
-        projection={"malpractice_count": 1, "current_round": 1},
         return_document=ReturnDocument.AFTER,
     )
+    if updated is not None:
+        updated["event_index"] = len(updated.get("malpractice_events") or []) - 1
     return updated
 
 
@@ -1086,6 +1102,7 @@ async def _broadcast_malpractice(
             "round": event_data.get("round"),
             "malpractice_count": new_count,
             "is_terminal": is_terminal,
+            "counted": event_data.get("counted", True),
             "screen_image_url": event_data.get("screen_image_url"),
             "timestamp": now.isoformat() if hasattr(now, "isoformat") else str(now),
         },
@@ -1158,25 +1175,32 @@ async def flag_malpractice(
         effective_monitoring,
         file_bytes_map or {},
     )
+    counted = _counts_toward_strikes(malpractice_type)
     event_data: dict = {
         "type": malpractice_type,
         "description": description or "",
         "timestamp": now,
         "round": round_number,
+        "counted": counted,
         # Predicted from the count we read; the authoritative terminal decision below uses
         # the atomically-incremented counter.
-        "is_terminal": current_count + 1 >= settings.MAX_MALPRACTICE_COUNT,
+        "is_terminal": counted and current_count + 1 >= settings.MAX_MALPRACTICE_COUNT,
         **s3_keys,
     }
 
-    updated = await _record_malpractice_event(db, submission_id, event_data, now)
+    updated = await _record_malpractice_event(db, submission_id, event_data, now, counted)
     if updated is None:  # became inactive while evidence was uploading
         return ignored
 
-    new_count = updated.get("malpractice_count", current_count + 1)
-    event_index = new_count - 1
-    is_terminal = new_count >= settings.MAX_MALPRACTICE_COUNT
-    if is_terminal:
+    new_count = updated.get("malpractice_count", current_count + (1 if counted else 0))
+    event_index = updated["event_index"]
+    is_terminal = counted and new_count >= settings.MAX_MALPRACTICE_COUNT
+    if not counted:
+        logger.info(
+            f"Malpractice recorded (not counted): submission_id={submission_id} "
+            f"type={malpractice_type} count={new_count}"
+        )
+    elif is_terminal:
         await _finalise_malpractice(db, submission_id, now)
         event_data["is_terminal"] = True
         logger.warning(
@@ -1197,6 +1221,7 @@ async def flag_malpractice(
         is_terminal=is_terminal,
         event_index=event_index,
         current_round=round_number,
+        counted=counted,
     )
 
 

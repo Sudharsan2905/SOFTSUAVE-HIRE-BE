@@ -150,6 +150,7 @@ async def _create_indexes(db: AsyncIOMotorDatabase) -> None:
     )
 
     await db.assessment_shares.create_index([("assessment_id", ASCENDING)])
+    await db.invite_mail_logs.create_index([("assessment_id", ASCENDING), ("sent_at", DESCENDING)])
     await db.assessment_shares.create_index([("share_link", ASCENDING)], unique=True)
 
     await db.refresh_tokens.create_index([("token_hash", ASCENDING)], unique=True)

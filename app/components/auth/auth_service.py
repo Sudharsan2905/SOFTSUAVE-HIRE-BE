@@ -6,7 +6,7 @@ import httpx
 from jose import JWTError, jwt
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
-from app.common.constants.app_constants import ADMIN_ROLES, CandidateType, UserRole
+from app.common.constants.app_constants import STAFF_ROLES, CandidateType, UserRole
 from app.common.constants.messages import ErrorMessages
 from app.common.exceptions import (
     ConflictException,
@@ -99,7 +99,7 @@ async def admin_login(db: AsyncIOMotorDatabase, email: str, password: str) -> Au
     Raises:
         UnauthorizedException: On invalid credentials or deactivated account.
     """
-    user = await db.users.find_one({"email": email_query(email), "role": {"$in": ADMIN_ROLES}})
+    user = await db.users.find_one({"email": email_query(email), "role": {"$in": STAFF_ROLES}})
     if not user or not await asyncio.to_thread(
         verify_password, password, user.get("password_hash", "")
     ):

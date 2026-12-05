@@ -46,6 +46,7 @@ class MalpracticeEventResponse(BaseModel):
     screen_video_url: str | None = None
     audio_clip_url: str | None = None
     is_terminal: bool = False
+    counted: bool = True
 
 
 class ScreenshotResponse(BaseModel):

@@ -578,6 +578,7 @@ async def _resolve_malpractice_events(events: list) -> list:
                 "screen_video_url": video,
                 "audio_clip_url": audio,
                 "is_terminal": ev.get("is_terminal", False),
+                "counted": ev.get("counted", True),
             }
         )
     return resolved

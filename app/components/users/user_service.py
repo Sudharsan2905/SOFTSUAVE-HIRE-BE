@@ -4,7 +4,7 @@ from typing import Any
 from bson import ObjectId
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
-from app.common.constants.app_constants import ADMIN_ROLES, CandidateType, UserRole
+from app.common.constants.app_constants import STAFF_ROLES, CandidateType, UserRole
 from app.common.constants.messages import ErrorMessages
 from app.common.exceptions import (
     ConflictException,
@@ -187,7 +187,7 @@ async def list_users(
     is_active_filter: bool | None = None,
 ) -> list[AdminUserResponse]:
     """Return all admin/super_admin users, optionally filtered by role or active status."""
-    query: dict = {"role": {"$in": ADMIN_ROLES}, "_id": {"$ne": ObjectId(current_user_id)}}
+    query: dict = {"role": {"$in": STAFF_ROLES}, "_id": {"$ne": ObjectId(current_user_id)}}
     if role_filter:
         query["role"] = role_filter
     if is_active_filter is not None:

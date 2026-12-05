@@ -4,7 +4,7 @@ from bson import ObjectId
 from fastapi import Depends
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from app.common.constants.app_constants import ADMIN_ROLES, UserRole
+from app.common.constants.app_constants import ADMIN_ROLES, STAFF_ROLES, UserRole
 from app.common.exceptions import ForbiddenException, UnauthorizedException
 from app.components.auth.auth_service import decode_access_token
 from app.core import user_cache
@@ -50,6 +50,13 @@ def require_admin(current_user: CurrentUser) -> dict:
     return current_user
 
 
+def require_staff(current_user: CurrentUser) -> dict:
+    """Admins, super admins and (view-only) interviewers."""
+    if current_user.get("role") not in [r.value for r in STAFF_ROLES]:
+        raise ForbiddenException("Staff access required")
+    return current_user
+
+
 def require_super_admin(current_user: CurrentUser) -> dict:
     if current_user.get("role") != UserRole.SUPER_ADMIN.value:
         raise ForbiddenException("Super admin access required")
@@ -63,5 +70,6 @@ def require_candidate(current_user: CurrentUser) -> dict:
 
 
 AdminUser = Annotated[dict, Depends(require_admin)]
+StaffUser = Annotated[dict, Depends(require_staff)]
 SuperAdminUser = Annotated[dict, Depends(require_super_admin)]
 CandidateUser = Annotated[dict, Depends(require_candidate)]
