@@ -1,3 +1,4 @@
+from email.mime.image import MIMEImage
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 
@@ -31,6 +32,59 @@ async def send_email(to_email: str, subject: str, html_body: str) -> None:
         logger.info(f"Email sent to {to_email} | Subject: {subject}")
     except Exception:
         logger.exception(f"Failed to send email to {to_email} | Subject: {subject}")
+
+
+async def send_bulk_email(
+    to_emails: list[str],
+    bcc_emails: list[str],
+    subject: str,
+    html_body: str,
+    text_body: str,
+    reply_to: str | None = None,
+    from_email: str | None = None,
+    inline_images: dict[str, bytes] | None = None,
+) -> None:
+    """Send one message to ``to_emails`` (visible) and ``bcc_emails`` (hidden from each other).
+
+    Unlike ``send_email`` this raises on failure so the caller can tell the user.
+    """
+    if not settings.SMTP_USER:
+        logger.info(
+            f"[Email Mock] To: {len(to_emails)} Bcc: {len(bcc_emails)} | Subject: {subject}"
+        )
+        return
+
+    msg = MIMEMultipart("related")
+    msg["Subject"] = subject
+    # Gmail keeps a custom From only for verified "Send mail as" aliases; otherwise it rewrites
+    # it to the login address, so the envelope sender below always stays SMTP_USER.
+    msg["From"] = from_email or settings.SMTP_USER
+    # With only Bcc recipients the visible To is the sender, so the header is never empty.
+    msg["To"] = ", ".join(to_emails) if to_emails else settings.SMTP_USER
+    if reply_to:
+        msg["Reply-To"] = reply_to
+    body = MIMEMultipart("alternative")
+    body.attach(MIMEText(text_body, "plain"))
+    body.attach(MIMEText(html_body, "html"))
+    msg.attach(body)
+    for cid, data in (inline_images or {}).items():
+        image = MIMEImage(data, _subtype="png")
+        image.add_header("Content-ID", f"<{cid}>")
+        image.add_header("Content-Disposition", "inline", filename=f"{cid}.png")
+        msg.attach(image)
+
+    # Authenticate with PLAIN only: aiosmtplib's generic login() retries another method after a
+    # rejection and Gmail then drops the connection, hiding the real "535 bad credentials" error.
+    async with aiosmtplib.SMTP(
+        hostname=settings.SMTP_HOST, port=settings.SMTP_PORT, start_tls=True, timeout=30
+    ) as smtp:
+        await smtp.auth_plain(settings.SMTP_USER, settings.SMTP_PASSWORD)
+        await smtp.send_message(
+            msg,
+            sender=settings.SMTP_USER,
+            recipients=[*(to_emails or [settings.SMTP_USER]), *bcc_emails],
+        )
+    logger.info(f"Bulk email sent: {len(to_emails)} To, {len(bcc_emails)} Bcc | Subject: {subject}")
 
 
 async def send_assessment_invite(

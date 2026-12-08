@@ -4,6 +4,7 @@ from enum import Enum
 class UserRole(str, Enum):
     SUPER_ADMIN = "super_admin"
     ADMIN = "admin"
+    INTERVIEWER = "interviewer"  # view-only; sees only assessments assigned to them
     CANDIDATE = "candidate"
 
 
@@ -55,6 +56,8 @@ class CandidateType(str, Enum):
 
 
 ADMIN_ROLES = [UserRole.SUPER_ADMIN, UserRole.ADMIN]
+# Everyone who may sign in to the admin portal (admins plus view-only interviewers).
+STAFF_ROLES = [UserRole.SUPER_ADMIN, UserRole.ADMIN, UserRole.INTERVIEWER]
 
 MAX_MALPRACTICE_COUNT = 3
 

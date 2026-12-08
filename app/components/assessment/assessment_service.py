@@ -13,6 +13,7 @@ from app.common.constants.app_constants import (
 )
 from app.common.constants.messages import ErrorMessages
 from app.common.exceptions import ConflictException, ForbiddenException, NotFoundException
+from app.common.services import email_service, email_templates
 from app.common.utils import (
     build_pagination_meta,
     decode_sharelink,
@@ -32,6 +33,7 @@ from app.components.assessment.result import (
 )
 from app.components.candidate import timing
 from app.components.storage import s3_service
+from app.core.config import settings
 from app.core.logging import logger
 
 _MATCH = "$match"
@@ -281,10 +283,16 @@ async def get_assessments(
     page: int,
     page_size: int,
     accessibility: str | None = None,
+    interviewer_id: str | None = None,
 ) -> dict:
-    """Return a paginated list of assessments in a workspace, with submission counts."""
+    """Return a paginated list of assessments in a workspace, with submission counts.
+
+    With ``interviewer_id`` only the assessments assigned to that interviewer are returned.
+    """
     skip, limit = paginate_query(page, page_size)
     query: dict = {"workspace_id": ObjectId(workspace_id), "is_active": True}
+    if interviewer_id:
+        query["assigned_interviewer_ids"] = interviewer_id
     if search:
         query["name"] = {_REGEX: safe_regex(search), _OPTIONS: "i"}
     if accessibility:
@@ -617,12 +625,25 @@ async def get_submissions(
 
     for d in docs:
         d["result"] = evaluate_result(d, pass_percentage)
+        d["violation_summary"] = summarize_violations(d.get("malpractice_events") or [])
 
     return {
         "pass_percentage": pass_percentage,
         "submissions": serialize_docs(docs),
         "pagination": build_pagination_meta(total, page, page_size),
     }
+
+
+_VIDEO_VIOLATIONS = {"multiple_faces", "face_absence", "eye_direction"}
+_NOISE_VIOLATIONS = {"background_noise", "audio_violation", "speaking"}
+
+
+def summarize_violations(events: list) -> dict:
+    """Admin-facing violation tally: every recorded event, split into counted and evidence-only."""
+    video = sum(1 for e in events if e.get("type") in _VIDEO_VIOLATIONS)
+    noise = sum(1 for e in events if e.get("type") in _NOISE_VIOLATIONS)
+    total = len(events)
+    return {"total": total, "counted": total - video - noise, "video": video, "noise": noise}
 
 
 def _enrich_question_from_map(q: dict, answers: dict, original_map: dict) -> None:
@@ -980,3 +1001,157 @@ async def update_permanent_link_restriction(
     )
     if result.matched_count == 0:
         raise NotFoundException(ErrorMessages.ASSESSMENT_NOT_FOUND)
+
+
+async def list_assignable_interviewers(
+    db: AsyncIOMotorDatabase, workspace_id: str, assessment_id: str
+) -> list[dict]:
+    """Active interviewers who are members of the workspace, with their assignment state."""
+    assessment = await db.assessments.find_one(
+        {"_id": ObjectId(assessment_id), "workspace_id": ObjectId(workspace_id)},
+        {"assigned_interviewer_ids": 1},
+    )
+    if not assessment:
+        raise NotFoundException(ErrorMessages.ASSESSMENT_NOT_FOUND)
+    assigned = set(assessment.get("assigned_interviewer_ids") or [])
+    users = await db.users.find(
+        {"role": "interviewer", "is_active": {"$ne": False}, "workspace_ids": workspace_id},
+        {"first_name": 1, "last_name": 1, "email": 1},
+    ).to_list(500)
+    return [
+        {
+            "id": str(u["_id"]),
+            "first_name": u.get("first_name", ""),
+            "last_name": u.get("last_name", ""),
+            "email": u.get("email", ""),
+            "role": "interviewer",
+            "assigned": str(u["_id"]) in assigned,
+        }
+        for u in users
+    ]
+
+
+async def assign_interviewers(
+    db: AsyncIOMotorDatabase, workspace_id: str, assessment_id: str, interviewer_ids: list[str]
+) -> dict:
+    """Replace the assessment's interviewers; only active interviewers of the workspace count."""
+    try:
+        oids = [ObjectId(i) for i in dict.fromkeys(interviewer_ids)]
+    except Exception as exc:
+        raise NotFoundException("Interviewer not found") from exc
+    valid = await db.users.find(
+        {
+            "_id": {"$in": oids},
+            "role": "interviewer",
+            "is_active": {"$ne": False},
+            "workspace_ids": workspace_id,
+        },
+        {"_id": 1},
+    ).to_list(500)
+    if len(valid) != len(oids):
+        raise NotFoundException("Interviewer not found in this workspace")
+    ids = [str(u["_id"]) for u in valid]
+    result = await db.assessments.update_one(
+        {"_id": ObjectId(assessment_id), "workspace_id": ObjectId(workspace_id)},
+        {"$set": {"assigned_interviewer_ids": ids, "updated_at": utcnow()}},
+    )
+    if not result.matched_count:
+        raise NotFoundException(ErrorMessages.ASSESSMENT_NOT_FOUND)
+    return {"assigned_interviewer_ids": ids}
+
+
+def _is_trusted_invite_link(link: str, share_link: str) -> bool:
+    """The mailed link must be this assessment's permanent link on an origin we serve."""
+    import re
+    from urllib.parse import urlparse
+
+    parsed = urlparse(link)
+    if parsed.scheme not in ("http", "https") or parsed.path != f"/assessment/{share_link}":
+        return False
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    if origin in settings.CORS_ORIGINS:
+        return True
+    return bool(settings.CORS_ORIGIN_REGEX and re.fullmatch(settings.CORS_ORIGIN_REGEX, origin))
+
+
+async def send_invite_mail(
+    db: AsyncIOMotorDatabase,
+    workspace_id: str,
+    assessment_id: str,
+    track: str,
+    to_emails: list[str],
+    bcc_emails: list[str],
+    link: str,
+    sender: dict,
+    from_email: str | None = None,
+) -> dict:
+    """Mail the chosen track's template to the To / Bcc recipients, with the assessment link."""
+    assessment = await db.assessments.find_one(
+        {"_id": ObjectId(assessment_id), "workspace_id": ObjectId(workspace_id), "is_active": True},
+        {"share_link": 1},
+    )
+    if not assessment:
+        raise NotFoundException(ErrorMessages.ASSESSMENT_NOT_FOUND)
+    if not _is_trusted_invite_link(link, assessment.get("share_link") or ""):
+        raise ForbiddenException("Invalid assessment link")
+
+    to_list = list(dict.fromkeys(e.strip().lower() for e in to_emails if e.strip()))
+    bcc_list = [
+        e
+        for e in dict.fromkeys(e.strip().lower() for e in bcc_emails if e.strip())
+        if e not in to_list
+    ]
+    sender_name = f"{sender.get('first_name', '')} {sender.get('last_name', '')}".strip() or "HR"
+    subject, html_body, text_body = email_templates.render_assessment_invite(
+        track, link, sender_name
+    )
+    logo = email_templates.load_logo_png()
+    try:
+        await email_service.send_bulk_email(
+            to_list,
+            bcc_list,
+            subject,
+            html_body,
+            text_body,
+            reply_to=from_email or sender.get("email"),
+            from_email=from_email,
+            inline_images={email_templates.LOGO_CID: logo} if logo else None,
+        )
+    except email_service.aiosmtplib.SMTPAuthenticationError as exc:
+        logger.error(f"Invite mail login rejected: {exc.code}")
+        raise ConflictException(
+            "The mail server rejected the sender login. Update the SMTP password "
+            "(a Gmail app password) in the backend mail settings."
+        ) from exc
+    except Exception as exc:
+        logger.exception("Invite mail failed")
+        raise ConflictException("Could not send the email. Check the mail settings.") from exc
+    await db.invite_mail_logs.insert_one(
+        {
+            "assessment_id": ObjectId(assessment_id),
+            "workspace_id": ObjectId(workspace_id),
+            "track": track,
+            "subject": subject,
+            "from_email": from_email or settings.SMTP_USER,
+            "to": to_list,
+            "bcc": bcc_list,
+            "sent_by": str(sender.get("_id", "")),
+            "sent_by_name": sender_name,
+            "sent_at": utcnow(),
+        }
+    )
+    return {"sent_to": len(to_list) + len(bcc_list), "subject": subject}
+
+
+async def list_sent_invites(
+    db: AsyncIOMotorDatabase, workspace_id: str, assessment_id: str, limit: int = 20
+) -> list[dict]:
+    """Most recent invitation mails sent for this assessment, newest first."""
+    docs = (
+        await db.invite_mail_logs.find(
+            {"assessment_id": ObjectId(assessment_id), "workspace_id": ObjectId(workspace_id)}
+        )
+        .sort("sent_at", -1)
+        .to_list(limit)
+    )
+    return serialize_docs(docs)

@@ -1,4 +1,6 @@
-from pydantic import BaseModel, Field, field_validator, model_validator
+from typing import Literal
+
+from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
 from app.common.constants.app_constants import (
     AssessmentAccessibility,
@@ -228,3 +230,27 @@ class UpdatePermanentLinkRestrictionRequest(BaseModel):
             if not self.restricted_emails:
                 raise ValueError(_ERR_RESTRICTED_EMAILS_REQUIRED)
         return self
+
+
+class SendInviteRequest(BaseModel):
+    """HR invitation mail: which template (track) and the To / Bcc recipients."""
+
+    track: Literal["java", "python"]
+    to: list[EmailStr] = Field(default_factory=list, max_length=100)
+    bcc: list[EmailStr] = Field(default_factory=list, max_length=100)
+    link: str = Field(..., min_length=10, max_length=500)
+    from_email: EmailStr | None = None
+
+    @model_validator(mode="after")
+    def need_a_recipient(self) -> "SendInviteRequest":
+        if not self.to and not self.bcc:
+            raise ValueError("Add at least one recipient")
+        if len(self.to) + len(self.bcc) > 100:
+            raise ValueError("At most 100 recipients per email")
+        return self
+
+
+class AssignInterviewersRequest(BaseModel):
+    """Full replacement of the interviewers assigned to an assessment."""
+
+    interviewer_ids: list[str] = Field(default_factory=list, max_length=200)

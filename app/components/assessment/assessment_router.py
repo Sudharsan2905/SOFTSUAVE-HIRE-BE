@@ -4,6 +4,7 @@ from bson import ObjectId
 from fastapi import BackgroundTasks, Query, Request
 
 from app.common.constants.messages import ErrorMessages, SuccessMessages
+from app.common.masking import mask_pii
 from app.common.response_models.assessment_responses import (
     AssessmentDetailResponse,
     AssessmentStatsResponse,
@@ -21,19 +22,22 @@ from app.components.assessment.access import (
     ShareGuard,
     SubmissionGuard,
     WorkspaceGuard,
+    is_interviewer,
     verify_assessments_in_workspace,
 )
 from app.components.assessment.assessment_schemas import (
+    AssignInterviewersRequest,
     CreateAssessmentRequest,
     CreateBatchRequest,
     CreateShareRequest,
     ReaccessRequest,
+    SendInviteRequest,
     TerminateSubmissionRequest,
     UpdateAssessmentRequest,
     UpdatePermanentLinkRestrictionRequest,
     UpdateShareRequest,
 )
-from app.components.auth.auth_dependencies import AdminUser
+from app.components.auth.auth_dependencies import AdminUser, StaffUser
 from app.core.dependencies import DB
 from app.core.limiter import limiter
 
@@ -125,7 +129,7 @@ async def export_score_filter(
 async def list_assessments(
     workspace_id: str,
     db: DB,
-    current_user: AdminUser,
+    current_user: StaffUser,
     search: Annotated[str | None, Query()] = None,
     sort_by: Annotated[str, Query()] = "created_at",
     sort_order: Annotated[str, Query()] = "desc",
@@ -134,7 +138,15 @@ async def list_assessments(
     accessibility: Annotated[str | None, Query()] = None,
 ) -> dict:
     result = await assessment_service.get_assessments(
-        db, workspace_id, search, sort_by, sort_order, page, page_size, accessibility
+        db,
+        workspace_id,
+        search,
+        sort_by,
+        sort_order,
+        page,
+        page_size,
+        accessibility,
+        interviewer_id=current_user["_id"] if is_interviewer(current_user) else None,
     )
     return success_response(SuccessMessages.ASSESSMENTS_RETRIEVED, result)
 
@@ -163,9 +175,11 @@ async def get_assessment(
     workspace_id: str,
     assessment_id: str,
     db: DB,
-    current_user: AdminUser,
+    current_user: StaffUser,
 ) -> dict:
     result = await assessment_service.get_assessment(db, workspace_id, assessment_id)
+    if is_interviewer(current_user):
+        result = mask_pii(result)
     return success_response(SuccessMessages.ASSESSMENT_RETRIEVED, result)
 
 
@@ -219,7 +233,7 @@ async def list_submissions(
     workspace_id: str,
     assessment_id: str,
     db: DB,
-    current_user: AdminUser,
+    current_user: StaffUser,
     search: Annotated[str | None, Query()] = None,
     sort_by: Annotated[str, Query()] = "created_at",
     sort_order: Annotated[str, Query()] = "desc",
@@ -245,6 +259,8 @@ async def list_submissions(
         result=result,
         batch=batch,
     )
+    if is_interviewer(current_user):
+        data = mask_pii(data)
     return success_response(SuccessMessages.SUBMISSIONS_RETRIEVED, data)
 
 
@@ -287,7 +303,7 @@ async def get_submission_stats(
     workspace_id: str,
     assessment_id: str,
     db: DB,
-    current_user: AdminUser,
+    current_user: StaffUser,
 ) -> dict:
     result = await assessment_service.get_submission_stats(db, assessment_id)
     return success_response(SuccessMessages.SUBMISSION_STATS_RETRIEVED, result)
@@ -299,9 +315,11 @@ async def get_submission(
     assessment_id: str,
     submission_id: str,
     db: DB,
-    current_user: AdminUser,
+    current_user: StaffUser,
 ) -> dict:
     result = await assessment_service.get_submission_detail(db, submission_id)
+    if is_interviewer(current_user):
+        result = mask_pii(result)
     return success_response(SuccessMessages.SUBMISSION_RETRIEVED, result)
 
 
@@ -401,7 +419,7 @@ async def get_candidate_submission(
     assessment_id: str,
     candidate_id: str,
     db: DB,
-    current_user: AdminUser,
+    current_user: StaffUser,
     version: Annotated[str, Query()] = "current",
 ) -> dict:
     from app.components.version_history import version_service
@@ -409,6 +427,8 @@ async def get_candidate_submission(
     result = await version_service.get_candidate_submission(
         db, assessment_id, candidate_id, version
     )
+    if is_interviewer(current_user):
+        result = mask_pii(result)
     return success_response(SuccessMessages.SUBMISSION_RETRIEVED, result)
 
 
@@ -421,7 +441,7 @@ async def get_candidate_screenshots(
     assessment_id: str,
     candidate_id: str,
     db: DB,
-    current_user: AdminUser,
+    current_user: StaffUser,
     version: Annotated[str, Query()] = "current",
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 24,
@@ -444,7 +464,7 @@ async def get_candidate_versions(
     assessment_id: str,
     candidate_id: str,
     db: DB,
-    current_user: AdminUser,
+    current_user: StaffUser,
 ) -> dict:
     from app.components.version_history import version_service
 
@@ -460,6 +480,81 @@ async def get_candidate_versions(
         raise NotFoundException(ErrorMessages.SUBMISSION_NOT_FOUND)
     versions = await version_service.get_versions_list(db, str(sub["_id"]))
     return success_response(SuccessMessages.VERSIONS_RETRIEVED, {"versions": versions})
+
+
+@router.get("/{assessment_id}/interviewers", dependencies=[AssessmentGuard])
+async def list_assignable_interviewers(
+    workspace_id: str,
+    assessment_id: str,
+    db: DB,
+    current_user: AdminUser,
+) -> dict:
+    """Interviewers in this workspace, flagged with whether they hold this assessment."""
+    result = await assessment_service.list_assignable_interviewers(db, workspace_id, assessment_id)
+    return success_response("Interviewers retrieved", result)
+
+
+@router.put("/{assessment_id}/interviewers", dependencies=[AssessmentGuard])
+async def assign_interviewers(
+    workspace_id: str,
+    assessment_id: str,
+    request: AssignInterviewersRequest,
+    db: DB,
+    current_user: AdminUser,
+) -> dict:
+    result = await assessment_service.assign_interviewers(
+        db, workspace_id, assessment_id, request.interviewer_ids
+    )
+    return success_response("Interviewers assigned", result)
+
+
+@router.get("/{assessment_id}/mail-sender", dependencies=[AssessmentGuard])
+async def get_mail_sender(
+    workspace_id: str,
+    assessment_id: str,
+    current_user: AdminUser,
+) -> dict:
+    """The address invitation mails are sent from (shown in the compose popup)."""
+    from app.core.config import settings
+
+    return success_response("Mail sender", {"from": settings.SMTP_USER or None})
+
+
+@router.get("/{assessment_id}/sent-invites", dependencies=[AssessmentGuard])
+async def list_sent_invites(
+    workspace_id: str,
+    assessment_id: str,
+    db: DB,
+    current_user: AdminUser,
+) -> dict:
+    """Stored history of invitation mails (recipients, template, sender, time)."""
+    result = await assessment_service.list_sent_invites(db, workspace_id, assessment_id)
+    return success_response("Sent invitations retrieved", result)
+
+
+@router.post("/{assessment_id}/send-invite", dependencies=[AssessmentGuard])
+@limiter.limit("10/minute")
+async def send_invite(
+    request: Request,
+    workspace_id: str,
+    assessment_id: str,
+    body: SendInviteRequest,
+    db: DB,
+    current_user: AdminUser,
+) -> dict:
+    """Email the Java or Python invitation template to the given candidates (Bcc)."""
+    result = await assessment_service.send_invite_mail(
+        db,
+        workspace_id,
+        assessment_id,
+        body.track,
+        [str(e) for e in body.to],
+        [str(e) for e in body.bcc],
+        body.link,
+        current_user,
+        str(body.from_email) if body.from_email else None,
+    )
+    return success_response("Invitation sent", result)
 
 
 @router.put("/{assessment_id}/permanent-restriction", dependencies=[AssessmentGuard])
