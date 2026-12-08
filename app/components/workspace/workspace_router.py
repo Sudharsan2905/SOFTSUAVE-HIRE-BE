@@ -7,7 +7,7 @@ from app.common.response_models.user_responses import AdminUserResponse
 from app.common.response_models.workspace_responses import WorkspaceResponse
 from app.common.responses import ApiResponse, success_response
 from app.common.router import DefaultResponseRouter
-from app.components.auth.auth_dependencies import AdminUser, SuperAdminUser
+from app.components.auth.auth_dependencies import AdminUser, StaffUser, SuperAdminUser
 from app.components.workspace import workspace_service
 from app.components.workspace.workspace_schemas import (
     CreateWorkspaceRequest,
@@ -23,7 +23,7 @@ router = DefaultResponseRouter()
 @router.get("")
 async def list_workspaces(
     db: DB,
-    current_user: AdminUser,
+    current_user: StaffUser,
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
 ) -> dict:
@@ -58,7 +58,7 @@ async def list_admin_users(
 async def get_workspace(
     workspace_id: str,
     db: DB,
-    current_user: AdminUser,
+    current_user: StaffUser,
 ) -> dict:
     result = await workspace_service.get_workspace(
         db, workspace_id, current_user["role"], current_user.get("workspace_ids", [])

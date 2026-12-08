@@ -53,6 +53,7 @@ class MalpracticeRecordResponse(BaseModel):
     is_terminal: bool
     event_index: int | None = None
     current_round: int
+    counted: bool = True
 
 
 class SessionStateResponse(BaseModel):

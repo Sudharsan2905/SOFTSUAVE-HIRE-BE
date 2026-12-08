@@ -107,6 +107,7 @@ class AssessmentListItemResponse(BaseModel):
     expected_candidates: int | None = None
     pass_percentage: int = DEFAULT_PASS_PERCENTAGE
     share_link: str
+    assigned_interviewer_ids: list[str] = []
     created_at: datetime
 
 

@@ -177,6 +177,35 @@ async def interview_websocket(websocket: WebSocket, submission_id: str) -> None:
         await manager.disconnect(submission_id, db, websocket)
 
 
+_background_tasks: set[asyncio.Task] = set()
+
+
+async def _lock_expired_session(
+    websocket: WebSocket, db: AsyncIOMotorDatabase, submission_id: str, sub: dict
+) -> bool:
+    """Round time is over: submit and lock the session now instead of waiting for the reaper.
+
+    Mirrors the reaper's auto-submit (atomic, so a candidate or admin finishing at the same
+    moment wins safely), pushes ``time_expired`` and scores in the background. Returns False
+    so the socket loop ends.
+    """
+    from app.common.utils import utcnow
+    from app.components.scheduler import submission_reaper
+    from app.components.scoring import scoring_tasks
+
+    round_number = await submission_reaper._auto_submit(db, sub, utcnow())
+    if round_number is not None:
+        logger.info("Round time over, session locked: submission_id={}", submission_id)
+        task = asyncio.create_task(
+            scoring_tasks.calculate_and_store_score(db, submission_id, round_number)
+        )
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
+    else:
+        await websocket.send_json({"type": "time_expired"})
+    return False
+
+
 async def _handle_ping(
     websocket: WebSocket,
     db: AsyncIOMotorDatabase,
@@ -195,7 +224,14 @@ async def _handle_ping(
     except (TypeError, ValueError):
         q_idx = 0
 
-    due = time.monotonic() - state.last_sync >= settings.WS_PING_SYNC_SECONDS
+    # The round timer is started by an HTTP call, not by anything pushed over this socket, so
+    # a copy cached before that call still says "not started" and would keep answering with the
+    # full round length (the candidate's countdown jumping back to e.g. 1 minute). Re-read the
+    # document on every ping until the timer is seen running.
+    due = (
+        time.monotonic() - state.last_sync >= settings.WS_PING_SYNC_SECONDS
+        or not timing.timer_started(state.sub)
+    )
     if q_idx != state.q_idx or due:
         try:
             sub = await db.assessment_submissions.find_one_and_update(
@@ -231,6 +267,9 @@ async def _handle_ping(
         state.sub = sub
         state.q_idx = q_idx
         state.last_sync = time.monotonic()
+
+    if timing.is_expired(state.sub, settings.SUBMIT_GRACE_SECONDS):
+        return await _lock_expired_session(websocket, db, submission_id, state.sub)
 
     await websocket.send_json(
         {
